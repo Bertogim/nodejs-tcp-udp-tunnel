@@ -1,7 +1,7 @@
 // server.js
 
 // By Bertogim
-// v1.6.2
+// v1.7.0
 
 const net = require("net");
 const dgram = require("dgram");
@@ -10,8 +10,9 @@ const fs = require("fs");
 const path = require("path");
 const readline = require('readline');
 const crypto = require('crypto');
+const dns = require("dns");
 
-const VERSION = "1.6.2";
+const VERSION = "1.7.0";
 
 // TLS-PSK (no certificates needed) used for the worker control channel when
 // enabled. The key is derived from the token, so auth and encryption share the
@@ -24,7 +25,7 @@ const TLS_CIPHERS = "PSK-AES256-GCM-SHA384:PSK-AES128-GCM-SHA256:PSK-CHACHA20-PO
 // Usage: node server.js [port] [--log-dir <path>] [--no-log] [--tls]
 //        [--blacklist <file>] [--bind <ip>]
 function parseArgs(argv) {
-  const opts = { positional: [], logDir: null, noLog: false, version: false, help: false, tls: false, blacklist: null, bind: null, showIp: false, hideIp: false };
+  const opts = { positional: [], logDir: null, noLog: false, version: false, help: false, tls: false, blacklist: null, bind: null, showIp: false, hideIp: false, allowPrivateTargets: false };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--no-log" || a === "--no-logs") opts.noLog = true;
@@ -32,6 +33,7 @@ function parseArgs(argv) {
     else if (a.startsWith("--log-dir=")) opts.logDir = a.slice("--log-dir=".length);
     else if (a === "--tls") opts.tls = true;
     else if (a === "--no-tls") opts.tls = false;
+    else if (a === "--allow-private-targets") opts.allowPrivateTargets = true;
     else if (a === "--blacklist") opts.blacklist = argv[++i] || null;
     else if (a.startsWith("--blacklist=")) opts.blacklist = a.slice("--blacklist=".length);
     else if (a === "--bind") opts.bind = argv[++i] || null;
@@ -313,6 +315,9 @@ Options:
   --bind <ip>          Address to listen on (default 0.0.0.0)
   --tls                Require TLS-PSK on the worker control connection
                        (the client must enable tls in its config)
+  --allow-private-targets
+                       Let the torrent proxy reach loopback/private addresses
+                       (off by default; never enable it on a public server)
   --blacklist <file>   Load IP/CIDR blacklist entries from a file
   --showip             Show full IP addresses in logs (saved to ip-settings.json)
   --hideip             Mask the last 2 octets of IPs again (default, saved to ip-settings.json)
@@ -518,6 +523,16 @@ async function main() {
     HEARTBEAT_PONG: 0x21,
     TCP_PAUSE: 0x30,
     TCP_RESUME: 0x31,
+    // Torrent/proxy mode: the worker asks the server to connect out, so that
+    // peer connections and tracker announces leave through the public server
+    // instead of the worker's (NATed) connection.
+    TCP_OPEN_OUT: 0x06,
+    TCP_OPEN_OK: 0x07,
+    TCP_OPEN_FAIL: 0x08,
+    UDP_ASSOC_OPEN: 0x09,
+    UDP_ASSOC_IN: 0x0A,
+    UDP_ASSOC_OUT: 0x0B,
+    UDP_ASSOC_CLOSE: 0x0C,
   };
 
   const CONTROL_KEEPALIVE_DELAY_MS = 30_000;
@@ -535,6 +550,13 @@ async function main() {
   const LOG_FAIL_THROTTLE_MS = parseInt(process.env.LOG_FAIL_THROTTLE_MS || '10000', 10);
   const MAX_UDP_CLIENTS = parseInt(process.env.MAX_UDP_CLIENTS || '10000', 10);
   const MAX_SESSION_IPS = parseInt(process.env.MAX_SESSION_IPS || '100000', 10);
+  // Torrent/proxy mode limits (outbound connections requested by the worker).
+  const MAX_PROXY_SESSIONS = parseInt(process.env.MAX_PROXY_SESSIONS || '2048', 10);
+  const MAX_PROXY_UDP_CHANNELS = parseInt(process.env.MAX_PROXY_UDP_CHANNELS || '16', 10);
+  const PROXY_UDP_TIMEOUT_MS = parseInt(process.env.PROXY_UDP_TIMEOUT_MS || '60000', 10);
+  // By default the proxy refuses to open connections to loopback/private/link
+  // local destinations: the server must not be usable to reach its own LAN.
+  const ALLOW_PRIVATE_TARGETS = ARGS.allowPrivateTargets || IP_FLAG_TRUE.test(process.env.PROXY_ALLOW_PRIVATE_TARGETS || "");
   const MAX_AUTH_DATA = 4096; // auth payloads are tiny (TUN1 <128-char token>); bounds parser growth
   const TCP_AUTH_PAYLOAD = `TUN1 ${TOKEN}`;
   const UDP_AUTH_PAYLOAD = `${WORKER_UDP_AUTH_PREFIX} ${TOKEN}`;
@@ -630,6 +652,8 @@ async function main() {
         ["PPs", String(pps)],
         ["Bandwidth", fmtBandwidth(bps)],
         ["Connections", String(tcpSessions.size + udpClients.size)],
+        ["Proxy TCP", String(countProxyTcpSessions())],
+        ["Proxy UDP", String(proxyUdpChannels.size)],
       ],
       [
         ["Connected", fmtList(active)],
@@ -656,6 +680,9 @@ async function main() {
     }
     for (const [ip, t] of authFailLogAt) {
       if (now - t > LOG_FAIL_THROTTLE_MS) authFailLogAt.delete(ip);
+    }
+    for (const [key, channel] of proxyUdpChannels) {
+      if (now - channel.lastSeen > PROXY_UDP_TIMEOUT_MS) closeProxyUdpChannel(key);
     }
   }, 10000));
 
@@ -857,6 +884,26 @@ async function main() {
         return;
       }
 
+      if (type === MSG_TYPE.TCP_OPEN_OUT) {
+        openProxyTcpSession(sid, data);
+        return;
+      }
+
+      if (type === MSG_TYPE.UDP_ASSOC_OPEN) {
+        openProxyUdpChannel(sid);
+        return;
+      }
+
+      if (type === MSG_TYPE.UDP_ASSOC_IN) {
+        sendProxyUdp(sid, data);
+        return;
+      }
+
+      if (type === MSG_TYPE.UDP_ASSOC_CLOSE) {
+        closeProxyUdpChannel(sid);
+        return;
+      }
+
       if (type === MSG_TYPE.TCP_DATA) {
         const session = tcpSessions.get(String(sid));
         if (!session) return;
@@ -1026,6 +1073,13 @@ async function main() {
               const sockClient = session.socket;
               if (sockClient && !sockClient.destroyed) sockClient.pause();
             }
+            // Proxy sessions belong to the worker's own SOCKS clients: there is
+            // no point in keeping the peer connections open without it.
+            for (const sid of Array.from(tcpSessions.keys())) {
+              const session = tcpSessions.get(sid);
+              if (session && session.proxy) dropProxySession(sid);
+            }
+            for (const key of Array.from(proxyUdpChannels.keys())) closeProxyUdpChannel(key);
           }
           workerUdpEndpoint = null;
         });
@@ -1143,6 +1197,274 @@ async function main() {
     if (chunk.length < 13 + dataLen) return true; // partial AUTH_HELLO, keep reading
     if (dataLen < TCP_AUTH_PAYLOAD.length) return false;
     return safeEqual(chunk.slice(13, 13 + TCP_AUTH_PAYLOAD.length).toString(), TCP_AUTH_PAYLOAD);
+  }
+
+  // ==================== Torrent proxy (outbound from the server) ====================
+  // The SOCKS5 listener runs on the worker; it forwards each destination here and
+  // the server dials it, so the peer/tracker sees the public server's address
+  // instead of the worker's NATed one. Only the authenticated worker can ask
+  // for these connections, and destinations can be restricted (see
+  // ALLOW_PRIVATE_TARGETS).
+  const proxyUdpChannels = new Map(); // sid -> { socket, lastSeen }
+
+  // "host:port" (the last colon separates the port, so bare IPv6 works too).
+  function parseProxyTarget(text) {
+    const s = String(text || "");
+    const i = s.lastIndexOf(":");
+    if (i <= 0) return null;
+    const host = s.slice(0, i).replace(/^\[/, "").replace(/\]$/, "");
+    const port = parseInt(s.slice(i + 1), 10);
+    if (!host || !Number.isInteger(port) || port <= 0 || port > 65535) return null;
+    return { host, port };
+  }
+
+  function isPrivateTargetAddress(addr) {
+    const ip = normalizeIP(addr);
+    const family = net.isIP(ip);
+    if (family === 4) {
+      const p = ip.split(".").map(Number);
+      if (p[0] === 0 || p[0] === 10 || p[0] === 127) return true;
+      if (p[0] === 100 && p[1] >= 64 && p[1] <= 127) return true;   // CGNAT
+      if (p[0] === 169 && p[1] === 254) return true;                 // link local
+      if (p[0] === 172 && p[1] >= 16 && p[1] <= 31) return true;
+      if (p[0] === 192 && p[1] === 168) return true;
+      if (p[0] === 198 && (p[1] === 18 || p[1] === 19)) return true; // benchmarking
+      if (p[0] >= 224) return true;                                  // multicast/reserved
+      return false;
+    }
+    if (family === 6) {
+      const b = parseIPv6ToBytes(ip);
+      if (!b) return true;
+      if (b.subarray(0, 15).every((x) => x === 0)) return true;       // :: and ::1
+      if ((b[0] & 0xfe) === 0xfc) return true;                        // fc00::/7 ULA
+      if (b[0] === 0xfe && (b[1] & 0xc0) === 0x80) return true;       // fe80::/10
+      return false;
+    }
+    return true;
+  }
+
+  // Resolves a destination once and only connects to an address that passed the
+  // policy check (avoids a DNS answer switching to a private address later).
+  // Results are cached briefly so the UDP relay does not resolve per packet.
+  const proxyResolveCache = new Map(); // host -> { address|null, at }
+  const PROXY_RESOLVE_TTL_MS = 60000;
+  const PROXY_RESOLVE_CACHE_MAX = 1024;
+
+  function denyProxyTarget(cb) {
+    cb(Object.assign(new Error("destination not allowed"), { code: "EACCES" }));
+  }
+
+  function cacheProxyResolution(host, address) {
+    if (proxyResolveCache.size >= PROXY_RESOLVE_CACHE_MAX) proxyResolveCache.clear();
+    proxyResolveCache.set(host, { address, at: Date.now() });
+  }
+
+  function resolveProxyTarget(host, cb, requireFamily) {
+    if (net.isIP(host)) {
+      if (!ALLOW_PRIVATE_TARGETS && isPrivateTargetAddress(host)) return denyProxyTarget(cb);
+      if (requireFamily && net.isIP(host) !== requireFamily) return denyProxyTarget(cb);
+      return cb(null, host);
+    }
+    const cacheKey = requireFamily ? `${host}|${requireFamily}` : host;
+    const cached = proxyResolveCache.get(cacheKey);
+    if (cached && Date.now() - cached.at < PROXY_RESOLVE_TTL_MS) {
+      if (!cached.address) return denyProxyTarget(cb);
+      return cb(null, cached.address);
+    }
+    dns.lookup(host, { all: true }, (err, addresses) => {
+      if (err) return cb(err);
+      const allowed = (addresses || []).filter((a) =>
+        (ALLOW_PRIVATE_TARGETS || !isPrivateTargetAddress(a.address)) &&
+        (!requireFamily || net.isIP(a.address) === requireFamily)
+      );
+      if (!allowed.length) {
+        cacheProxyResolution(cacheKey, null);
+        return denyProxyTarget(cb);
+      }
+      cacheProxyResolution(cacheKey, allowed[0].address);
+      cb(null, allowed[0].address);
+    });
+  }
+
+  function countProxyTcpSessions() {
+    let n = 0;
+    for (const session of tcpSessions.values()) if (session.proxy) n++;
+    return n;
+  }
+
+  function sendProxyFail(sid, reason) {
+    sendToWorker(MSG_TYPE.TCP_OPEN_FAIL, sid, Buffer.from(String(reason || "error")));
+  }
+
+  function dropProxySession(sid) {
+    const key = String(sid);
+    const session = tcpSessions.get(key);
+    if (!session) return;
+    totalQueuedBytes -= session.queueSize;
+    session.queue = [];
+    session.queueSize = 0;
+    session.paused = false;
+    session.workerBlocked = false;
+    tcpSessions.delete(key);
+    if (session.socket && !session.socket.destroyed) {
+      session.socket.removeListener("drain", session.onDrain);
+      try { session.socket.destroy(); } catch { }
+    }
+  }
+
+  function openProxyTcpSession(sid, data) {
+    const key = String(sid);
+    const target = parseProxyTarget(data ? data.toString("utf8") : "");
+    if (!target) { sendProxyFail(sid, "bad target"); return; }
+    if (tcpSessions.has(key)) { sendProxyFail(sid, "session exists"); return; }
+    if (tcpSessions.size >= MAX_CONNECTIONS || countProxyTcpSessions() >= MAX_PROXY_SESSIONS) {
+      sendProxyFail(sid, "too many sessions");
+      return;
+    }
+
+    const session = {
+      socket: null,
+      queue: [],
+      queueSize: 0,
+      paused: false,
+      workerBlocked: false,
+      proxy: true,
+      target,
+    };
+    session.onDrain = () => {
+      const sock = session.socket;
+      if (!session.paused || !sock || sock.destroyed) return;
+      while (session.queue.length > 0) {
+        const chunk = session.queue.shift();
+        session.queueSize -= chunk.length;
+        totalQueuedBytes -= chunk.length;
+        if (sock.write(chunk) === false) return;
+      }
+      if (session.queue.length === 0) {
+        session.paused = false;
+        sendToWorker(MSG_TYPE.TCP_RESUME, sid, null);
+      }
+    };
+    tcpSessions.set(key, session);
+
+    resolveProxyTarget(target.host, (err, address) => {
+      if (tcpSessions.get(key) !== session) return; // cancelled while resolving
+      if (err) {
+        tcpSessions.delete(key);
+        sendProxyFail(sid, err.code === "EACCES" ? "destination not allowed" : (err.code || "resolve failed"));
+        return;
+      }
+
+      let connected = false;
+      let sock;
+      try {
+        sock = net.connect({ host: address, port: target.port, highWaterMark: CLIENT_SOCKET_HIGH_WATERMARK });
+      } catch (e) {
+        tcpSessions.delete(key);
+        sendProxyFail(sid, e.code || "connect failed");
+        return;
+      }
+      session.socket = sock;
+      sock.setNoDelay(true);
+      sock.setKeepAlive(true, CONTROL_KEEPALIVE_DELAY_MS);
+      sock.on("drain", session.onDrain);
+
+      sock.on("connect", () => {
+        connected = true;
+        stats.connections++;
+        sendToWorker(MSG_TYPE.TCP_OPEN_OK, sid, null);
+        // Anything the worker sent while the dial was in progress.
+        while (session.queue.length > 0) {
+          const chunk = session.queue.shift();
+          session.queueSize -= chunk.length;
+          totalQueuedBytes -= chunk.length;
+          if (sock.write(chunk) === false) break;
+        }
+      });
+
+      sock.on("data", (chunk) => {
+        countTraffic(chunk.length);
+        if (!sendToWorker(MSG_TYPE.TCP_DATA, sid, chunk) && !session.workerBlocked) {
+          session.workerBlocked = true;
+          sock.pause();
+        }
+      });
+
+      sock.on("close", () => {
+        const wasCurrent = tcpSessions.get(key) === session;
+        dropProxySession(sid);
+        if (wasCurrent && connected) sendToWorker(MSG_TYPE.TCP_CLOSE, sid, null);
+      });
+
+      sock.on("error", (err) => {
+        // Peers refusing connections is normal in BitTorrent: no per-session log.
+        if (!connected) {
+          const wasCurrent = tcpSessions.get(key) === session;
+          dropProxySession(sid);
+          if (wasCurrent) sendProxyFail(sid, err.code || "connect failed");
+        }
+        try { sock.destroy(); } catch { }
+      });
+    });
+  }
+
+  function closeProxyUdpChannel(sid) {
+    const key = String(sid);
+    const channel = proxyUdpChannels.get(key);
+    if (!channel) return;
+    proxyUdpChannels.delete(key);
+    try { channel.socket.close(); } catch { }
+  }
+
+  function openProxyUdpChannel(sid) {
+    const key = String(sid);
+    if (proxyUdpChannels.has(key)) return;
+    if (proxyUdpChannels.size >= MAX_PROXY_UDP_CHANNELS) {
+      let oldestKey = null;
+      let oldest = Infinity;
+      for (const [k, ch] of proxyUdpChannels) {
+        if (ch.lastSeen < oldest) { oldest = ch.lastSeen; oldestKey = k; }
+      }
+      if (oldestKey !== null) closeProxyUdpChannel(oldestKey);
+      if (proxyUdpChannels.size >= MAX_PROXY_UDP_CHANNELS) return;
+    }
+
+    // One unconnected UDP socket per association: replies arriving on it are
+    // unambiguously tied to the worker that asked for the association.
+    const socket = dgram.createSocket("udp4");
+    const channel = { socket, lastSeen: Date.now() };
+    socket.on("message", (msg, rinfo) => {
+      channel.lastSeen = Date.now();
+      if (!workerConnected) return;
+      countTraffic(msg.length);
+      const head = Buffer.from(rinfo.address + ":" + rinfo.port);
+      sendToWorker(MSG_TYPE.UDP_ASSOC_OUT, Number(sid), Buffer.concat([head, Buffer.from([0]), msg]));
+    });
+    socket.on("error", () => closeProxyUdpChannel(sid));
+    socket.bind(0);
+    proxyUdpChannels.set(key, channel);
+  }
+
+  function sendProxyUdp(sid, data) {
+    const key = String(sid);
+    const channel = proxyUdpChannels.get(key);
+    if (!channel || !data) return;
+    const nullIdx = data.indexOf(0);
+    if (nullIdx <= 0) return;
+    const target = parseProxyTarget(data.toString("utf8", 0, nullIdx));
+    if (!target) return;
+    const payload = data.subarray(nullIdx + 1);
+    if (payload.length === 0) return;
+    channel.lastSeen = Date.now();
+    // Hostnames are resolved and policy-checked here too, so a name pointing at
+    // a loopback/private address cannot bypass the target restriction. The relay
+    // socket is IPv4, so ask for an IPv4 destination.
+    resolveProxyTarget(target.host, (err, address) => {
+      if (err || !address) return;
+      if (proxyUdpChannels.get(key) !== channel) return; // association closed meanwhile
+      countTraffic(payload.length);
+      try { channel.socket.send(payload, target.port, address, () => { }); } catch { }
+    }, 4);
   }
 
   // --- UDP from clients ---
@@ -1356,6 +1678,7 @@ async function main() {
     }
     tcpSessions.clear();
     udpClients.clear();
+    for (const key of Array.from(proxyUdpChannels.keys())) closeProxyUdpChannel(key);
     if (worker) { try { worker.destroy(); } catch { } }
     if (logStream && !logStream.destroyed) {
       try { logStream.end(finish); } catch { finish(); }

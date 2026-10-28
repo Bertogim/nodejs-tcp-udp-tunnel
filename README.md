@@ -2,6 +2,8 @@
 
 Run a standalone tunnel without dependencies on a Node.js hosting and make local TCP and UDP services accessible from anywhere using a single public port.
 
+It can also be used as a **SOCKS5 torrent proxy for qBittorrent** when you are behind NAT: your outbound peer/tracker connections leave from the public server (so nothing at home is exposed and no public IP is needed), while the same public port accepts incoming peers and forwards them to your local client. See [Torrent Proxy (qBittorrent)](#torrent-proxy-qbittorrent).
+
 ---
 
 ## Quick Setup
@@ -52,6 +54,7 @@ mode: 1 tcp, 2 udp, 3 tcp+udp [3]:
 tcp socket (IP:port): 127.0.0.1:25565
 udp socket (IP:port) (Enter for same as TCP) [127.0.0.1:25565]:
 add http redirection to another socket? 1 no, 2 yes (Enter for no) [1]:
+enable the local SOCKS5 torrent proxy (qBittorrent)? 1 no, 2 yes (Enter for no) [1]:
 encrypt the control channel with TLS? 1 no, 2 yes (Enter for no) [1]:
 ```
 
@@ -77,6 +80,10 @@ encrypt the control channel with TLS? 1 no, 2 yes (Enter for no) [1]:
                 "enabled": false,
                 "socket": "LOCALIP:PORT"
             },
+            "socks": {
+                "enabled": false,
+                "socket": "127.0.0.1:1080"
+            },
             "tls": {
                 "enabled": false
             }
@@ -92,6 +99,7 @@ Explanation of the fields:
 - **`tcp.socket`**: address and port of the local TCP service you want to expose (e.g., `127.0.0.1:22` for SSH, `127.0.0.1:25565` for Minecraft).
 - **`udp.socket`**: address and port of the local UDP service.
 - **`http`** (optional): when enabled (`enabled: true`), the client inspects the first bytes of each new TCP connection. If it looks like an HTTP request (starts with `GET`, `POST`, etc.), it routes to the specified HTTP port instead of the TCP port. **Caution**: This can break some specific server-first games.
+- **`socks`** (optional): when enabled (`enabled: true`), the client also listens on that address as a **SOCKS5 proxy** and forwards every connection through the tunnel, so it leaves from the public server. This is the torrent mode: point qBittorrent at it. Keep it on `127.0.0.1`, it has no authentication. See [Torrent Proxy (qBittorrent)](#torrent-proxy-qbittorrent).
 - **`tls`** (optional): when `enabled: true`, the worker control connection is encrypted with TLS-PSK (see [Control Channel Security (TLS)](#control-channel-security-tls)). The server must be started with `--tls` or `TLS=1`, otherwise it will reject the encrypted handshake.
 
 Run the client:
@@ -126,6 +134,7 @@ Once both are running, your local services are accessible from the internet via 
 - The client establishes a persistent TCP control connection to the server and authenticates with the token.
 - The client also opens a UDP control socket to the server for efficient UDP forwarding.
 - Incoming traffic is encapsulated into length‑prefixed binary frames and forwarded to the client, which then connects to the local services.
+- In torrent mode the client also listens as a SOCKS5 proxy on loopback. Those connections are opened by the *server* (they are outgoing from the public side, so peers see the server's address) and relayed over the same control connection.
 - Heartbeats keep the connection alive; if broken, the client automatically reconnects.
 
 ### Protocol (Binary Frames)
@@ -142,6 +151,8 @@ Message types include:
 - `UDP_IN`, `UDP_OUT`
 - `AUTH_HELLO`, `AUTH_OK`, `AUTH_FAIL`
 - `HEARTBEAT_PING`, `HEARTBEAT_PONG`
+- `TCP_OPEN_OUT`, `TCP_OPEN_OK`, `TCP_OPEN_FAIL` (torrent mode: the worker asks the server to dial a destination)
+- `UDP_ASSOC_OPEN`, `UDP_ASSOC_IN`, `UDP_ASSOC_OUT`, `UDP_ASSOC_CLOSE` (torrent mode: SOCKS5 UDP relay channels)
 
 Authentication is performed by sending `TUN1 <token>` inside an `AUTH_HELLO` message.
 
@@ -153,6 +164,67 @@ Authentication is performed by sending `TUN1 <token>` inside an `AUTH_HELLO` mes
 - Per‑session backpressure: when a single client's connection cannot keep up, the server pauses *only that session* (via `TCP_PAUSE`/`TCP_RESUME`) instead of stalling the whole worker.
 - Uplink backpressure: if the worker control socket is congested, the server pauses reading from the affected public socket until it drains.
 - The client also pauses reading from local sockets when its control connection's write buffer is full. These mechanisms ensure stability under heavy load.
+
+---
+
+## Torrent Proxy (qBittorrent)
+
+Typical problem: you are behind NAT (or CGNAT), you cannot accept incoming peers, and you do not want to expose your home IP. The tunnel solves both directions with the same public server and port:
+
+```
+qBittorrent --(SOCKS5 on 127.0.0.1)--> client.js ==tunnel==> server.js --> peers / trackers   (outbound)
+peers --> server.js:PORT ==tunnel==> client.js --> qBittorrent listening port                 (inbound)
+```
+
+- **Outbound** (you connect to peers and trackers): qBittorrent uses the local SOCKS5 listener; every connection is opened by the server, so the remote side only sees the server's address.
+- **Inbound** (peers connect to you): they reach `SERVER_IP:PORT`; the server forwards it to your local qBittorrent port, exactly like any other tunneled TCP/UDP service. That is what makes you reachable while behind NAT.
+
+### 1. Server
+
+```bash
+node server.js 9000 --tls
+```
+
+Nothing else is needed: the torrent mode is driven by the client. `--tls` is recommended so the token is not sent in clear text. By default the server refuses to open connections to loopback/private/link-local destinations, so an authenticated worker cannot use it to reach the server's own LAN; if you really need that, start it with `--allow-private-targets`.
+
+### 2. Client
+
+`client.json`:
+
+```json
+{
+    "config": [
+        {
+            "vps": { "socket": "203.0.113.10:9000", "token": "YOUR_TOKEN_HERE" },
+            "tcp": { "enabled": true, "socket": "127.0.0.1:9000" },
+            "udp": { "enabled": true, "socket": "127.0.0.1:9000" },
+            "http": { "enabled": false, "socket": "127.0.0.1:8080" },
+            "socks": { "enabled": true, "socket": "127.0.0.1:1080" },
+            "tls": { "enabled": true }
+        }
+    ]
+}
+```
+
+`tcp.socket` and `udp.socket` point to your **qBittorrent listening port**, and that port should be the **same number as the tunnel port** (`9000` here). qBittorrent announces its listening port to trackers, so it has to match the public port peers will connect to.
+
+### 3. qBittorrent
+
+Options → Connection:
+
+1. **Port used for incoming connections**: `9000` (the same number as the server port).
+2. **Proxy Server**: type `SOCKS5`, host `127.0.0.1`, port `1080`, no authentication.
+3. Enable the options that route **peer connections** and **general/tracker traffic** through the proxy (`Use proxy for peer connections` and `Use proxy for general purposes`; on versions that show `Use proxy only for torrents`, leave it off). This is what makes trackers see the server's address.
+4. Disable **uTP**, **DHT**, **PeX** and **LSD** to begin with: they create a lot of small UDP flows and the tunnel is optimized for TCP. UDP is relayed too (SOCKS5 `UDP ASSOCIATE`, useful for UDP trackers), but it travels over the control channel.
+
+With tracker announces proxied, the tracker records the server's IP and your listening port, so incoming peers connect to the server and are forwarded to you. If you prefer to announce without proxying trackers, set qBittorrent's "IP address to announce to trackers" to the server's public IP instead and keep the incoming port forwarding.
+
+### Torrent mode limitations
+
+- All BitTorrent traffic goes through the public server: its bandwidth and monthly transfer quota are the limit.
+- The data plane is **not** encrypted by `--tls` (only the control channel is). Between home and server the tunnel uses its own framing, but that is not cryptographic protection; layer WireGuard/SSH on top if you need it.
+- The SOCKS5 listener has no authentication and is meant for `127.0.0.1`. Do not expose it to your LAN or the internet.
+- The UDP relay is IPv4-only, there is one worker per server, and IPv6 peers are not reached through the relay.
 
 ---
 
@@ -258,6 +330,7 @@ Server (`node server.js [port] [options]`):
 |------|-------------|
 | `--bind <ip>` | Address to listen on (default `0.0.0.0`) |
 | `--tls` | Require TLS‑PSK on the worker control connection |
+| `--allow-private-targets` | Let the torrent proxy reach loopback/private addresses (off by default) |
 | `--blacklist <file>` | Load IP/CIDR blacklist entries from a file |
 | `--showip` | Show full IP addresses in logs (saved to `ip-settings.json`) |
 | `--hideip` | Mask the last 2 octets of IPs again (default, saved to `ip-settings.json`) |
@@ -291,8 +364,8 @@ node client.js --version
 
 Both server and client print periodic statistics to the console:
 
-- **Server** (every 5 s): worker TCP/UDP status, paused TCP sessions, **packets/s (PPs)**, **bandwidth** and current **Connections** (TCP + UDP flows) of tunneled traffic, connected IP addresses, recent IPs (last 5 minutes), active session IPs.
-- **Client** (every 1 s): worker TCP/UDP status, number of active TCP/UDP sessions, **packets/s (PPs)**, **bandwidth** and current **Connections** (TCP + UDP sessions) of tunneled traffic.
+- **Server** (every 5 s): worker TCP/UDP status, paused TCP sessions, **packets/s (PPs)**, **bandwidth**, current **Connections** (TCP + UDP flows) of tunneled traffic, **Proxy TCP/Proxy UDP** (torrent mode sessions), connected IP addresses, recent IPs (last 5 minutes), active session IPs.
+- **Client** (every 1 s): worker TCP/UDP status, the SOCKS5 listener address (or `off`), number of active TCP/UDP sessions, **packets/s (PPs)**, **bandwidth** and current **Connections** (TCP + UDP sessions) of tunneled traffic.
 
 PPs and bandwidth are sampled once per tick from plain counters (an increment per packet), so they add no per-packet work and no measurable overhead to the forwarding path.
 
@@ -330,7 +403,7 @@ NO_LOG=1 node client.js /path/to/config.json
 The test suite spins up a real `server.js` + `client.js` + local origin service on loopback ports and checks behaviour end to end. It needs `git` (used to fetch the `v1.0.0` baseline for the regression test) and is Linux/macOS only (memory/CPU sampling reads `/proc`). No dev dependencies are required.
 
 ```bash
-npm test        # full correctness suite (10 suites, see below)
+npm test        # full correctness suite (11 suites, see below)
 npm run bench   # throughput + CPU benchmark (tune with N_READERS, DURATION_MS)
 ```
 
@@ -347,6 +420,7 @@ npm run test:ratelimit    # per-IP connection rate limit drops excess connection
 npm run test:tls          # TLS control channel: works end-to-end, plaintext/wrong-token rejected
 npm run test:blacklist    # IP blacklist: single IP + CIDR blocked on TCP and UDP
 npm run test:privacy      # IP display privacy (hideip default, showip/hideip, persistence) + PPs/Bandwidth stats
+npm run test:socks        # torrent mode: SOCKS5 CONNECT + UDP ASSOCIATE through the tunnel, private targets refused (IP or hostname)
 ```
 
 The `test:regression` suite is the sensitivity check: it runs the pre-optimization `v1.0.0` server and expects it to stall a fast client while another client is paused. If that ever stops failing, the isolation guarantee has regressed.
@@ -363,6 +437,7 @@ The `test:regression` suite is the sensitivity check: it runs the pre-optimizati
 - **Bounded pre-auth parsing**: handshake payloads are capped (`MAX_AUTH_DATA`, 4 KB).
 - **Per-IP rate limiting** on TCP connections, plus a hard `MAX_CONNECTIONS` cap, so a connection flood cannot exhaust file descriptors/RAM. UDP limits only the rate of **new** endpoints per IP; established flows (e.g. game traffic) are never throttled.
 - **Bounded bookkeeping**: `udpClients`, `sessionIPs` and `recentConnections` have hard caps, and repeated failure logs are throttled per IP.
+- **The torrent proxy is worker-only and target-restricted**: outbound connections can only be requested by an authenticated worker, are capped in number, and by default destinations in loopback/private/link-local ranges are refused so the server cannot be used to reach its own LAN.
 
 ### What is NOT protected (threat model)
 
@@ -370,6 +445,8 @@ The `test:regression` suite is the sensitivity check: it runs the pre-optimizati
 - **Forwarded traffic is not encrypted.** TLS protects the *control* channel; the tunneled TCP/UDP data is still relayed unencrypted. If the tunneled service carries sensitive data you should layer your own encryption on top.
 - **UDP is unauthenticated per datagram** and cannot be encrypted by this design; source addresses are spoofable, so UDP tunnels can be abused as relays/amplifiers.
 - **The public port is an open relay by design.** Anyone who can reach it gets their TCP connection forwarded to your local service. Security of that service (SSH keys, game auth, etc.) is what actually protects it.
+- **The torrent-mode SOCKS5 listener has no authentication.** It is bound to `127.0.0.1` by default and is meant to be used only by local applications; binding it to `0.0.0.0` turns it into an open proxy on your LAN. The client logs a warning when you do that.
+- **In torrent mode the public server is your exit node.** It sees your peer/tracker traffic and its IP is the one peers and trackers record. Traffic between your machine and the server is not encrypted by `--tls`.
 - Limits are **soft** protections for availability, not confidentiality.
 
 ---
@@ -397,6 +474,10 @@ The `test:regression` suite is the sensitivity check: it runs the pre-optimizati
 | `LOG_FAIL_THROTTLE_MS` | Minimum interval between failure logs for the same IP | `10000` |
 | `MAX_UDP_CLIENTS` | Hard cap on tracked UDP client endpoints | `10000` |
 | `MAX_SESSION_IPS` | Hard cap on tracked session/recent IPs | `100000` |
+| `MAX_PROXY_SESSIONS` | Max concurrent outbound (torrent proxy) TCP sessions | `2048` |
+| `MAX_PROXY_UDP_CHANNELS` | Max concurrent SOCKS5 UDP relay channels | `16` |
+| `PROXY_UDP_TIMEOUT_MS` | Idle timeout for a SOCKS5 UDP relay channel | `60000` (60 s) |
+| `PROXY_ALLOW_PRIVATE_TARGETS` | Set to `1`/`true` to let the torrent proxy reach loopback/private destinations (also `--allow-private-targets`) | (disabled) |
 
 ---
 
@@ -424,6 +505,10 @@ The `test:regression` suite is the sensitivity check: it runs the pre-optimizati
 | IP is blocked (TCP dropped / UDP ignored) | Blacklist entry matches the source IP | Remove the IP/CIDR from `blacklist.txt`, `--blacklist <file>`, or `IP_BLACKLIST`. |
 | Both sides kept the same `--tls` but connection still fails | `token` file predates TLS / was regenerated | TLS derives its key from the token — delete `token`, restart the server, and copy the new value to the client. |
 | UDP not working | UDP port blocked or client UDP socket not connected | Ensure both TCP and UDP are open on the hosting firewall. Check client logs for UDP errors. |
+| qBittorrent cannot connect through the proxy | SOCKS5 listener off, tunnel down, or wrong port | The client log must show `SOCKS5 torrent proxy listening` and `[+] authenticated`; while the tunnel is down the SOCKS5 listener rejects connections on purpose. |
+| Peers cannot connect back to me | Announced port does not match the public port | Use the same port number for the tunnel and qBittorrent's listening port, and route tracker announces through the proxy (or set the announce IP). |
+| SOCKS5 CONNECT fails with "not allowed" | The destination is loopback/private | Expected: the server refuses private targets. Only use `--allow-private-targets` when you trust the worker. |
+| Torrents are slow or UDP trackers fail | uTP/DHT/LSD create many small UDP flows | Disable uTP, DHT, PeX and LSD; the relay is optimized for TCP. |
 | High memory usage | Too many slow clients buffering data | Lower `GLOBAL_QUEUE_BUDGET` or `MAX_PER_SESSION_QUEUE` (env vars on the server). |
 | Client disconnects repeatedly | Heartbeat timeout | Check network stability; increase `HEARTBEAT_TIMEOUT_MS` in the code if needed. |
 

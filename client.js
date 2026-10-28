@@ -1,7 +1,7 @@
 // client.js
 
 // By Bertogim
-// v1.6.2
+// v1.7.0
 
 const net = require("net");
 const dgram = require("dgram");
@@ -11,7 +11,7 @@ const path = require("path");
 const readline = require("readline");
 const crypto = require("crypto");
 
-const VERSION = "1.6.2";
+const VERSION = "1.7.0";
 
 // TLS-PSK on the worker control channel (no certificates required). The key is
 // derived from the same token the server uses, so it must match on both ends.
@@ -315,6 +315,9 @@ Options:
   -h, --help           Show this help and exit
   -v, --version        Show version and exit
 
+Torrent proxy: set "socks": { "enabled": true, "socket": "127.0.0.1:1080" }
+in client.json and point qBittorrent's SOCKS5 proxy at it (see README).
+
 Environment: TLS=1, SHOW_IP/HIDE_IP, NO_LOG, LOG_DIR, UDP_SESSION_TIMEOUT_MS, MAX_UDP_SESSIONS.`);
 }
 
@@ -350,7 +353,7 @@ process.on("unhandledRejection", (err) => {
   shutdown("unhandledRejection", 1);
 });
 
-function StartTunnel(VPS_NAME, TOKEN, VPS_IP, VPS_PORT, LOCAL_TCP_HOST, LOCAL_TCP_PORT, LOCAL_UDP_HOST, LOCAL_UDP_PORT, ENABLE_HTTP_PORT, LOCAL_HTTP_HOST, LOCAL_HTTP_PORT, ENABLE_TLS) {
+function StartTunnel(VPS_NAME, TOKEN, VPS_IP, VPS_PORT, LOCAL_TCP_HOST, LOCAL_TCP_PORT, LOCAL_UDP_HOST, LOCAL_UDP_PORT, ENABLE_HTTP_PORT, LOCAL_HTTP_HOST, LOCAL_HTTP_PORT, ENABLE_TLS, ENABLE_SOCKS, SOCKS_HOST, SOCKS_PORT) {
 
   const BUFFER_SIZE = 256 * 1024; // 256KB
 
@@ -389,6 +392,15 @@ function StartTunnel(VPS_NAME, TOKEN, VPS_IP, VPS_PORT, LOCAL_TCP_HOST, LOCAL_TC
     HEARTBEAT_PONG: 0x21,
     TCP_PAUSE: 0x30,
     TCP_RESUME: 0x31,
+    // Torrent/proxy mode: outbound connections are opened by the server, so
+    // peers and trackers see the public server address, not ours.
+    TCP_OPEN_OUT: 0x06,
+    TCP_OPEN_OK: 0x07,
+    TCP_OPEN_FAIL: 0x08,
+    UDP_ASSOC_OPEN: 0x09,
+    UDP_ASSOC_IN: 0x0A,
+    UDP_ASSOC_OUT: 0x0B,
+    UDP_ASSOC_CLOSE: 0x0C,
   };
 
   const CONTROL_KEEPALIVE_DELAY_MS = 30_000;
@@ -453,6 +465,7 @@ function StartTunnel(VPS_NAME, TOKEN, VPS_IP, VPS_PORT, LOCAL_TCP_HOST, LOCAL_TC
         ["Tunnel", VPS_NAME],
         ["Worker TCP", ui[(workerTcpStatus === "YES") ? "good" : "bad"](workerTcpStatus)],
         ["Worker UDP", ui[(workerUdpStatus === "YES") ? "good" : "bad"](workerUdpStatus)],
+        ["SOCKS", ENABLE_SOCKS ? `${SOCKS_HOST}:${SOCKS_PORT}` : ui.dim("off")],
       ],
       [
         ["TCP sessions", String(tcpSessions.size)],
@@ -650,6 +663,13 @@ function StartTunnel(VPS_NAME, TOKEN, VPS_IP, VPS_PORT, LOCAL_TCP_HOST, LOCAL_TC
       s.pending = [];
     }
     udpSessions.clear();
+
+    // SOCKS5 UDP associations die with the tunnel (their control sockets too).
+    for (const key of Array.from(socksUdpAssocs.keys())) {
+      const assoc = socksUdpAssocs.get(key);
+      if (assoc) { try { assoc.sock.destroy(); } catch { } }
+      closeSocksUdpAssoc(Number(key));
+    }
   }
 
   // Helper to establish local connection (TCP or HTTP)
@@ -830,8 +850,362 @@ function StartTunnel(VPS_NAME, TOKEN, VPS_IP, VPS_PORT, LOCAL_TCP_HOST, LOCAL_TC
     });
   }
 
-  function closeUdpSession(key) {
-    const s = udpSessions.get(key);
+  // ==================== SOCKS5 torrent proxy (local listener) ====================
+  // qBittorrent talks to this listener on loopback. Every CONNECT (and every
+  // UDP ASSOCIATE datagram) goes through the tunnel and the *server* opens it,
+  // so peers and trackers see the public server's address instead of ours.
+  // Incoming peers keep using the normal port forward (server -> local TCP/UDP
+  // port), which is what makes us reachable while behind NAT.
+  const socksUdpAssocs = new Map(); // channel sid -> { socket, clientAddr, sock }
+  let socksServer = null;
+  let nextSocksSid = 0x80000000;    // server-allocated sids are small, so no clash
+
+  function allocSocksSid() {
+    const sid = nextSocksSid;
+    nextSocksSid = nextSocksSid >= 0xffffff00 ? 0x80000000 : nextSocksSid + 1;
+    return sid;
+  }
+
+  function formatIPv6(buf, off) {
+    const parts = [];
+    for (let i = 0; i < 8; i++) parts.push(buf.readUInt16BE(off + i * 2).toString(16));
+    return parts.join(":");
+  }
+
+  function ipv4ToBuffer(host) {
+    const m = String(host).match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+    if (!m) return null;
+    const out = Buffer.alloc(4);
+    for (let i = 0; i < 4; i++) {
+      const n = Number(m[i + 1]);
+      if (n > 255) return null;
+      out[i] = n;
+    }
+    return out;
+  }
+
+  function ipv6ToBuffer(host) {
+    const str = String(host);
+    const mapped = str.startsWith("::ffff:") ? ipv4ToBuffer(str.slice(7)) : null;
+    if (mapped) return Buffer.concat([Buffer.alloc(10), Buffer.from([0xff, 0xff]), mapped]);
+    const dbl = str.indexOf("::");
+    if (dbl !== -1 && str.indexOf("::", dbl + 1) !== -1) return null;
+    const expand = (part) => {
+      const groups = [];
+      if (!part) return groups;
+      for (const g of part.split(":")) {
+        if (g.includes(".")) {
+          const v4 = ipv4ToBuffer(g);
+          if (!v4) return null;
+          groups.push(v4.readUInt16BE(0), v4.readUInt16BE(2));
+        } else {
+          if (!/^[0-9a-f]{1,4}$/i.test(g)) return null;
+          groups.push(parseInt(g, 16));
+        }
+      }
+      return groups;
+    };
+    let groups;
+    if (dbl === -1) {
+      groups = expand(str);
+      if (!groups || groups.length !== 8) return null;
+    } else {
+      const head = expand(str.slice(0, dbl));
+      const tail = expand(str.slice(dbl + 2));
+      if (!head || !tail) return null;
+      const fill = 8 - head.length - tail.length;
+      if (fill < 0) return null;
+      groups = head.concat(new Array(fill).fill(0), tail);
+    }
+    const out = Buffer.alloc(16);
+    for (let i = 0; i < 8; i++) out.writeUInt16BE(groups[i] & 0xffff, i * 2);
+    return out;
+  }
+
+  // "host:port" as used inside proxy frames (last colon separates the port).
+  function parseTargetString(text) {
+    const s = String(text || "");
+    const i = s.lastIndexOf(":");
+    if (i <= 0) return null;
+    const host = s.slice(0, i).replace(/^\[/, "").replace(/\]$/, "");
+    const port = parseInt(s.slice(i + 1), 10);
+    if (!host || !Number.isInteger(port) || port <= 0 || port > 65535) return null;
+    return { host, port };
+  }
+
+  // SOCKS5 address (ATYP + addr + port). Returns { more: true } when the buffer
+  // is incomplete, { host, port, end } on success and null when malformed.
+  function readSocksAddr(buf, off) {
+    if (off >= buf.length) return { more: true };
+    const atyp = buf[off];
+    let p = off + 1;
+    let host;
+    if (atyp === 0x01) {
+      if (buf.length < p + 4) return { more: true };
+      host = `${buf[p]}.${buf[p + 1]}.${buf[p + 2]}.${buf[p + 3]}`;
+      p += 4;
+    } else if (atyp === 0x03) {
+      if (buf.length < p + 1) return { more: true };
+      const len = buf[p];
+      p += 1;
+      if (buf.length < p + len) return { more: true };
+      host = buf.toString("utf8", p, p + len);
+      p += len;
+    } else if (atyp === 0x04) {
+      if (buf.length < p + 16) return { more: true };
+      host = formatIPv6(buf, p);
+      p += 16;
+    } else {
+      return null;
+    }
+    if (buf.length < p + 2) return { more: true };
+    return { host, port: buf.readUInt16BE(p), end: p + 2 };
+  }
+
+  function socksReply(sock, code) {
+    // ATYP 1 + 0.0.0.0:0 is valid for CONNECT replies (BND.ADDR is ignored).
+    const b = Buffer.alloc(10);
+    b[0] = 0x05; b[1] = code; b[2] = 0x00; b[3] = 0x01;
+    try { sock.write(b); } catch { }
+  }
+
+  function socksReplyUdp(sock, host, port) {
+    const ip = ipv4ToBuffer(host) || Buffer.from([127, 0, 0, 1]);
+    const b = Buffer.alloc(10);
+    b[0] = 0x05; b[1] = 0x00; b[2] = 0x00; b[3] = 0x01;
+    ip.copy(b, 4);
+    b.writeUInt16BE(port, 8);
+    try { sock.write(b); } catch { }
+  }
+
+  function socksUdpHeader(host, port) {
+    const v4 = ipv4ToBuffer(host);
+    const v6 = v4 ? null : ipv6ToBuffer(host);
+    const addr = v4 || v6;
+    if (addr) {
+      const b = Buffer.alloc(4 + addr.length + 2);
+      b[3] = v4 ? 0x01 : 0x04;
+      addr.copy(b, 4);
+      b.writeUInt16BE(port, 4 + addr.length);
+      return b;
+    }
+    const name = Buffer.from(String(host), "utf8");
+    if (!name.length || name.length > 255) return null;
+    const b = Buffer.alloc(4 + 1 + name.length + 2);
+    b[3] = 0x03;
+    b[4] = name.length;
+    name.copy(b, 5);
+    b.writeUInt16BE(port, 5 + name.length);
+    return b;
+  }
+
+  function closeSocksUdpAssoc(sid) {
+    const key = String(sid);
+    const assoc = socksUdpAssocs.get(key);
+    if (!assoc) return;
+    socksUdpAssocs.delete(key);
+    try { assoc.socket.close(); } catch { }
+    sendMessage(MSG_TYPE.UDP_ASSOC_CLOSE, sid, null);
+  }
+
+  function startSocksUdpAssociate(sock) {
+    if (!controlAuthenticated) {
+      socksReply(sock, 0x01); // tunnel not ready
+      try { sock.end(); } catch { }
+      return;
+    }
+
+    const sid = allocSocksSid();
+    const socket = dgram.createSocket("udp4");
+    const assoc = { socket, sid, clientAddr: null, sock };
+    socksUdpAssocs.set(String(sid), assoc);
+    let done = false;
+
+    socket.on("message", (msg, rinfo) => {
+      if (msg.length < 4) return;
+      if (msg[2] !== 0x00) return; // FRAG: fragmentation is not supported
+      const at = readSocksAddr(msg, 3);
+      if (!at || at.more) return;
+      if (!at.port) return;
+      const payload = msg.subarray(at.end);
+      if (!payload.length) return;
+      assoc.clientAddr = rinfo;
+      countTraffic(payload.length);
+      sendMessage(
+        MSG_TYPE.UDP_ASSOC_IN,
+        sid,
+        Buffer.concat([Buffer.from(`${at.host}:${at.port}`), Buffer.from([0]), payload])
+      );
+    });
+
+    socket.on("error", () => {
+      if (done) return;
+      done = true;
+      closeSocksUdpAssoc(sid);
+    });
+
+    // The relay address is advertised in the reply, so it can stay on IPv4
+    // loopback even if the SOCKS listener itself is on ::1.
+    const udpHost = net.isIP(SOCKS_HOST) === 4 && SOCKS_HOST !== "0.0.0.0" ? SOCKS_HOST : "127.0.0.1";
+    socket.bind(0, udpHost, () => {
+      if (sock.destroyed) {
+        if (!done) { done = true; closeSocksUdpAssoc(sid); }
+        return;
+      }
+      socksReplyUdp(sock, udpHost, socket.address().port);
+      sendMessage(MSG_TYPE.UDP_ASSOC_OPEN, sid, null);
+      console.log(`[*] SOCKS5 UDP relay on ${udpHost}:${socket.address().port}`);
+    });
+
+    const cleanup = () => {
+      if (done) return;
+      done = true;
+      closeSocksUdpAssoc(sid);
+    };
+    sock.on("close", cleanup);
+    sock.on("error", () => { try { sock.destroy(); } catch { } });
+  }
+
+  function startSocksConnect(sock, host, port) {
+    if (!controlAuthenticated) {
+      socksReply(sock, 0x01); // tunnel not ready
+      try { sock.end(); } catch { }
+      return;
+    }
+
+    const sid = allocSocksSid();
+    const session = {
+      socket: sock,
+      ready: false,
+      pending: [],
+      port,
+      host,
+      writeBlocked: false,
+      _drainListenerAttached: false,
+      remotePaused: false,
+      socks: true,
+      connectTimer: null,
+    };
+    tcpSessions.set(String(sid), session);
+
+    const drop = () => {
+      if (session.connectTimer) { clearTimeout(session.connectTimer); session.connectTimer = null; }
+      pausedLocalSockets.delete(sock);
+      if (session.writeBlocked) {
+        session.writeBlocked = false;
+        blockedWritesCount--;
+        resumeControlIfPossible();
+      }
+      session.pending = [];
+      tcpSessions.delete(String(sid));
+    };
+
+    sock.on("data", (chunk) => {
+      countTraffic(chunk.length);
+      const ok = sendMessage(MSG_TYPE.TCP_DATA, sid, chunk);
+      if (!ok && !pausedLocalSockets.has(sock)) {
+        sock.pause();
+        pausedLocalSockets.add(sock);
+      }
+    });
+
+    sock.on("close", () => {
+      drop();
+      sendMessage(MSG_TYPE.TCP_CLOSE, sid, null);
+    });
+
+    sock.on("error", () => { try { sock.destroy(); } catch { } });
+
+    session.connectTimer = setTimeout(() => {
+      if (session.ready) return;
+      console.log(`[-] SOCKS5 CONNECT ${host}:${port} timed out`);
+      socksReply(sock, 0x06); // TTL expired
+      try { sock.end(); } catch { }
+      drop();
+      sendMessage(MSG_TYPE.TCP_CLOSE, sid, null);
+    }, 30000);
+
+    sendMessage(MSG_TYPE.TCP_OPEN_OUT, sid, Buffer.from(`${host}:${port}`));
+  }
+
+  function handleSocksConnection(sock) {
+    sock.setNoDelay(true);
+    let buf = Buffer.alloc(0);
+    let stage = "greeting";
+    let finished = false;
+
+    const finish = () => {
+      finished = true;
+      sock.removeListener("data", onData);
+    };
+
+    const onData = (chunk) => {
+      if (finished) return;
+      buf = buf.length ? Buffer.concat([buf, chunk]) : chunk;
+
+      if (stage === "greeting") {
+        if (buf.length < 2) return;
+        if (buf[0] !== 0x05) { finish(); try { sock.destroy(); } catch { } return; }
+        const n = buf[1];
+        if (buf.length < 2 + n) return;
+        const methods = buf.subarray(2, 2 + n);
+        buf = buf.subarray(2 + n);
+        if (!methods.includes(0x00)) {
+          console.log("[-] SOCKS5 client offered no supported auth method");
+          try { sock.end(Buffer.from([0x05, 0xff])); } catch { }
+          return finish();
+        }
+        try { sock.write(Buffer.from([0x05, 0x00])); } catch { }
+        stage = "request";
+      }
+
+      if (stage === "request") {
+        if (buf.length < 4) return;
+        if (buf[0] !== 0x05) { finish(); try { sock.destroy(); } catch { } return; }
+        const cmd = buf[1];
+        const at = readSocksAddr(buf, 3);
+        if (!at) {
+          socksReply(sock, 0x08); // address type not supported
+          try { sock.end(); } catch { }
+          return finish();
+        }
+        if (at.more) return;
+        buf = buf.subarray(at.end);
+
+        if (cmd === 0x01) {          // CONNECT
+          finish();
+          sock.pause();
+          startSocksConnect(sock, at.host, at.port);
+          return;
+        }
+        if (cmd === 0x03) {          // UDP ASSOCIATE
+          finish();
+          startSocksUdpAssociate(sock);
+          return;
+        }
+        socksReply(sock, 0x07);      // command not supported
+        try { sock.end(); } catch { }
+        finish();
+      }
+    };
+
+    sock.on("data", onData);
+    sock.on("error", () => { try { sock.destroy(); } catch { } });
+  }
+
+  if (ENABLE_SOCKS) {
+    socksServer = net.createServer(handleSocksConnection);
+    socksServer.on("error", (err) => console.log(`[-] SOCKS5 server error: ${err.message}`));
+    socksServer.listen(SOCKS_PORT, SOCKS_HOST, () => {
+      console.log(`[+] SOCKS5 torrent proxy listening on ${SOCKS_HOST}:${SOCKS_PORT}`);
+      const loopback = SOCKS_HOST === "127.0.0.1" || SOCKS_HOST === "::1" || SOCKS_HOST === "localhost";
+      if (!loopback) {
+        console.log(`[!] SOCKS5 has no authentication: keep ${SOCKS_HOST}:${SOCKS_PORT} on loopback or it becomes an open proxy`);
+      }
+    });
+  }
+
+  function closeUdpSession(key) {    const s = udpSessions.get(key);
     if (!s) return;
     udpSessions.delete(key);
     s.pending = [];
@@ -938,6 +1312,46 @@ function StartTunnel(VPS_NAME, TOKEN, VPS_IP, VPS_PORT, LOCAL_TCP_HOST, LOCAL_TC
           s.socket.resume();
           console.log(`[*] Session ${sid} resumed (received from server)`);
         }
+        return;
+      }
+
+      if (type === MSG_TYPE.TCP_OPEN_OK) {
+        const s = tcpSessions.get(String(sid));
+        if (!s || !s.socks) return;
+        if (s.connectTimer) { clearTimeout(s.connectTimer); s.connectTimer = null; }
+        socksReply(s.socket, 0x00);
+        s.ready = true;
+        console.log(`[*] SOCKS5 CONNECT ${s.host}:${s.port}`);
+        if (!s.socket.destroyed && !pausedLocalSockets.has(s.socket) && !s.remotePaused) s.socket.resume();
+        return;
+      }
+
+      if (type === MSG_TYPE.TCP_OPEN_FAIL) {
+        const s = tcpSessions.get(String(sid));
+        if (!s || !s.socks) return;
+        if (s.connectTimer) { clearTimeout(s.connectTimer); s.connectTimer = null; }
+        const reason = data ? data.toString() : "";
+        socksReply(s.socket, /not allowed/.test(reason) ? 0x02 : 0x05);
+        try { s.socket.end(); } catch { }
+        tcpSessions.delete(String(sid));
+        console.log(`[-] SOCKS5 CONNECT ${s.host}:${s.port} failed (${reason || "error"})`);
+        return;
+      }
+
+      if (type === MSG_TYPE.UDP_ASSOC_OUT) {
+        const assoc = socksUdpAssocs.get(String(sid));
+        if (!assoc || !assoc.clientAddr || !data) return;
+        const nullIdx = data.indexOf(0);
+        if (nullIdx <= 0) return;
+        const target = parseTargetString(data.toString("utf8", 0, nullIdx));
+        if (!target) return;
+        const payload = data.subarray(nullIdx + 1);
+        const header = socksUdpHeader(target.host, target.port);
+        if (!header) return;
+        countTraffic(payload.length);
+        try {
+          assoc.socket.send(Buffer.concat([header, payload]), assoc.clientAddr.port, assoc.clientAddr.address, () => { });
+        } catch { }
         return;
       }
 
@@ -1119,6 +1533,7 @@ function StartTunnel(VPS_NAME, TOKEN, VPS_IP, VPS_PORT, LOCAL_TCP_HOST, LOCAL_TC
     stopHeartbeat();
     stopUdpHello();
     closeAllSessions();
+    try { if (socksServer) socksServer.close(); } catch { }
     try { if (control) control.destroy(); } catch { }
     try { if (udpControl) udpControl.close(); } catch { }
   }
@@ -1139,6 +1554,7 @@ const EXAMPLE_CONFIG = {
     tcp: { enabled: true, socket: "127.0.0.1:7000" },
     udp: { enabled: true, socket: "127.0.0.1:7000" },
     http: { comment: "Detects HTTP to send to another socket. This can break some specific server-first games", enabled: false, socket: "127.0.0.1:8080" },
+    socks: { comment: "Local SOCKS5 proxy for torrent clients (qBittorrent). Outbound traffic exits through the public server, so peers and trackers see the server IP. No authentication: keep it on 127.0.0.1", enabled: false, socket: "127.0.0.1:1080" },
     tls: { comment: "Encrypt the control channel with the server. The server must be started with --tls or TLS=1", enabled: false }
   }]
 };
@@ -1200,6 +1616,13 @@ async function runSetup() {
   let httpSocket = "127.0.0.1:8080";
   if (httpAnswer === "2") httpSocket = await askSocket("http socket (IP:port)", "127.0.0.1:8080");
 
+  let socksAnswer = "pending";
+  while (!["", "1", "2"].includes(socksAnswer)) {
+    socksAnswer = await ask("enable the local SOCKS5 torrent proxy (qBittorrent)? 1 no, 2 yes (Enter for no)", "1");
+  }
+  let socksSocket = "127.0.0.1:1080";
+  if (socksAnswer === "2") socksSocket = await askSocket("socks socket (IP:port)", "127.0.0.1:1080");
+
   let tlsAnswer = "pending";
   while (!["", "1", "2"].includes(tlsAnswer)) {
     tlsAnswer = await ask("encrypt the control channel with TLS? 1 no, 2 yes (Enter for no)", "1");
@@ -1213,6 +1636,7 @@ async function runSetup() {
       tcp: { enabled: mode === "1" || mode === "3", socket: tcpSocket },
       udp: { enabled: mode === "2" || mode === "3", socket: udpSocket },
       http: { comment: EXAMPLE_CONFIG.config[0].http.comment, enabled: httpAnswer === "2", socket: httpSocket },
+      socks: { comment: EXAMPLE_CONFIG.config[0].socks.comment, enabled: socksAnswer === "2", socket: socksSocket },
       tls: { comment: EXAMPLE_CONFIG.config[0].tls.comment, enabled: tlsAnswer === "2" }
     }]
   };
@@ -1249,15 +1673,18 @@ async function main() {
     const tcpData = parseSocket(c.tcp.socket, "TCP SOCKET");
     const udpData = parseSocket(c.udp.socket, "UDP SOCKET");
     const httpData = parseSocket(c.http.socket, "HTTP SOCKET");
+    const enableSocks = !!(c.socks && c.socks.enabled);
+    const socksData = parseSocket((c.socks && c.socks.socket) || "127.0.0.1:1080", "SOCKS SOCKET");
     const enableTls = TLS_FROM_ENV || !!(c.tls && c.tls.enabled);
 
     console.log(`[*] Configuring instance: ${c.vps.socket}`);
     console.log(`[*] TCP: ${c.tcp.enabled ? "on" : "off"} ${c.tcp.socket}`);
     console.log(`[*] UDP: ${c.udp.enabled ? "on" : "off"} ${c.udp.socket}`);
     console.log(`[*] HTTP: ${c.http.enabled ? "on" : "off"} ${c.http.socket}`);
+    console.log(`[*] SOCKS5: ${enableSocks ? "on" : "off"} ${socksData.host}:${socksData.port}`);
     console.log(`[*] TLS: ${enableTls ? "on" : "off"}`);
 
-    StartTunnel(c.vps.socket, c.vps.token, vpsData.host, vpsData.port, tcpData.host, tcpData.port, udpData.host, udpData.port, c.http.enabled, httpData.host, httpData.port, enableTls)
+    StartTunnel(c.vps.socket, c.vps.token, vpsData.host, vpsData.port, tcpData.host, tcpData.port, udpData.host, udpData.port, c.http.enabled, httpData.host, httpData.port, enableTls, enableSocks, socksData.host, socksData.port)
   });
 
   // Stopping is handled exclusively by the signal handlers above (SIGINT,
