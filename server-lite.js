@@ -3,8 +3,9 @@
 //
 // Only the essentials: token auth + TCP tunnel + UDP tunnel. Everything else is
 // gone: no addons, no SOCKS/torrent proxy, no IP blacklist, no per-IP rate
-// limits, no stats UI, no bandwidth counters, no file logging, no IP masking,
-// no stdin commands. What remains is the wire protocol the standard client
+// limits, no bandwidth-heavy UI, no file logging, no IP masking, no stdin
+// commands. A minimal one-line status (worker TCP/UDP state, sessions, traffic
+// rates) is printed every 30s. What remains is the wire protocol the standard client
 // speaks, with a hot path tuned for throughput:
 //
 //   - Zero-copy fast path in the frame parser: a chunk that is exactly one
@@ -26,6 +27,7 @@ const path = require("path");
 const crypto = require("crypto");
 
 const VERSION = "1.7.0";
+const _tty = process.stdout.isTTY === true;
 
 // TLS-PSK (no certificates) for the worker control channel. Same parameters as
 // the standard server: identity "TUN1", magic "TUNS", key = SHA-256(token).
@@ -136,7 +138,7 @@ async function main() {
   console.log(TLS_ENABLED
     ? "[*] Control TLS: ENABLED (TLS-PSK 1.2, key derived from the token)"
     : "[*] Control TLS: disabled (--notls)");
-  console.log(`[*] lite mode: no addons, no blacklist, no rate limits, no stats UI`);
+  console.log(`[*] lite mode: no addons, no blacklist, no rate limits (status line every 30s)`);
 
   let worker = null;
   let workerConnected = false;
@@ -146,6 +148,22 @@ async function main() {
   const udpClients = new Map();    // "ip:port" -> { address, port, lastSeen }
   let nextSid = 1;
   let totalQueuedBytes = 0;
+
+  // --- Tiny status UI: O(1) per frame (one integer increment each), sampled
+  // and rendered only once per status tick, never inside the hot path. ---
+  const good = (s) => (_tty ? `\x1b[32m${s}\x1b[39m` : s);
+  const bad = (s) => (_tty ? `\x1b[31m${s}\x1b[39m` : s);
+  let totalConnections = 0;
+  let trafficIn = { packets: 0, bytes: 0 };   // clients -> worker
+  let trafficOut = { packets: 0, bytes: 0 };  // worker -> clients
+  const countIn = (n) => { trafficIn.packets++; trafficIn.bytes += n; };
+  const countOut = (n) => { trafficOut.packets++; trafficOut.bytes += n; };
+  const fmtRate = (bps) => {
+    if (bps >= 1024 * 1024) return (bps / (1024 * 1024)).toFixed(1) + "MB/s";
+    if (bps >= 1024) return (bps / 1024).toFixed(1) + "kB/s";
+    return Math.round(bps) + "B/s";
+  };
+  const fmtCount = (n) => (n >= 1e6 ? (n / 1e6).toFixed(1) + "M" : n >= 1e3 ? (n / 1e3).toFixed(1) + "k" : String(n));
 
   const udpServer = dgram.createSocket("udp4");
 
@@ -247,7 +265,7 @@ async function main() {
         authenticated = true;
         clearTimeout(authTimer);
         if (workerConnected) { sock.destroy(); return; } // single worker
-        console.log("[+] Worker connected");
+        console.log(`[+] Worker TCP connected${_tty ? " " + good("YES") : ""}`);
         worker = sock;
         worker.setNoDelay(true);
         worker.setKeepAlive(true, CONTROL_KEEPALIVE_DELAY_MS);
@@ -279,7 +297,7 @@ async function main() {
           if (worker === sock) {
             worker = null;
             workerConnected = false;
-            console.log("[-] Worker disconnected");
+            console.log(`[-] Worker TCP disconnected${_tty ? " " + bad("NO") : ""}`);
             for (const session of tcpSessions.values()) {
               session.workerBlocked = false;
               if (session.socket && !session.socket.destroyed) session.socket.pause();
@@ -302,6 +320,7 @@ async function main() {
         const session = tcpSessions.get(String(sid));
         const sockClient = session && session.socket;
         if (!sockClient || sockClient.destroyed) return;
+        countOut(data ? data.length : 0);
 
         if (session.paused) {
           session.queue.push(data);
@@ -348,6 +367,7 @@ async function main() {
         const entry = udpClients.get(data.toString("utf8", 0, nullIdx));
         if (!entry) return;
         entry.lastSeen = Date.now();
+        countOut(data.length - nullIdx - 1);
         udpServer.send(data.subarray(nullIdx + 1), entry.port, entry.address, () => { });
         return;
       }
@@ -375,6 +395,7 @@ async function main() {
 
     if (tcpSessions.size >= MAX_CONNECTIONS) { sock.destroy(); return; }
 
+    totalConnections++;
     const sid = nextSid++;
     const key = String(sid);
     const session = { socket: sock, queue: [], queueSize: 0, paused: false, workerBlocked: false, early: null };
@@ -413,6 +434,7 @@ async function main() {
 
     sock.on("data", (chunk) => {
       if (workerConnected) {
+        countIn(chunk.length);
         // If the worker cannot keep up, stop reading from this client.
         if (!sendToWorker(MSG_TYPE.TCP_DATA, sid, chunk) && !sock.isPaused()) {
           session.workerBlocked = true;
@@ -428,6 +450,7 @@ async function main() {
 
   // --- UDP ---
   function handleClientUdpPacket(msg, rinfo) {
+    countIn(msg.length);
     const srcKey = rinfo.address + ":" + rinfo.port;
     let entry = udpClients.get(srcKey);
     if (!entry) {
@@ -469,6 +492,7 @@ async function main() {
     const entry = udpClients.get(msg.toString("utf8", 13, nullIdx));
     if (!entry) return;
     entry.lastSeen = Date.now();
+    countOut(13 + dataLen - (nullIdx + 1));
     udpServer.send(msg.subarray(nullIdx + 1, 13 + dataLen), entry.port, entry.address, () => { });
   }
 
@@ -480,7 +504,9 @@ async function main() {
       if (totalLen === msg.length && 13 + dataLen === totalLen && totalLen <= MAX_AUTH_DATA &&
         msg.length >= 13 + UDP_AUTH_PAYLOAD.length &&
         safeEqual(msg.toString("utf8", 13, 13 + UDP_AUTH_PAYLOAD.length), UDP_AUTH_PAYLOAD)) {
+        const firstOrNewIp = !workerUdpEndpoint || workerUdpEndpoint.address !== rinfo.address;
         workerUdpEndpoint = { address: rinfo.address, port: rinfo.port, lastSeen: Date.now() };
+        if (firstOrNewIp) console.log(`[+] Worker UDP endpoint registered (${rinfo.address}:${rinfo.port})`);
         udpServer.send(encodeMessage(MSG_TYPE.AUTH_OK, 0, null), rinfo.port, rinfo.address, () => { });
         return;
       }
@@ -550,14 +576,32 @@ async function main() {
   // Timers of one tick each (10s), trivial CPU cost:
   //   - stale worker heartbeat / UDP endpoint watchdog
   //   - stale UDP client sweep
+  //   - one status line every 3rd tick (30s): worker TCP/UDP state, session
+  //     counts and traffic rates sampled from the O(1) counters.
+  let tick = 0;
+  let lastInBytes = 0, lastOutBytes = 0;
   setInterval(() => {
     if (worker && !worker.destroyed && Date.now() - (worker.lastHeartbeatAt || 0) > WORKER_HEARTBEAT_TIMEOUT_MS) {
+      console.log("[-] worker heartbeat timed out, closing stale control socket");
       worker.destroy();
     }
-    if (workerUdpEndpoint && Date.now() - workerUdpEndpoint.lastSeen > WORKER_UDP_TIMEOUT_MS) workerUdpEndpoint = null;
+    if (workerUdpEndpoint && Date.now() - workerUdpEndpoint.lastSeen > WORKER_UDP_TIMEOUT_MS) {
+      console.log("[-] Worker UDP endpoint timed out");
+      workerUdpEndpoint = null;
+    }
     const now = Date.now();
     for (const [key, client] of udpClients) {
       if (now - client.lastSeen > UDP_CLIENT_TIMEOUT_MS) udpClients.delete(key);
+    }
+
+    if (++tick % 3 === 0) {
+      const inBps = (trafficIn.bytes - lastInBytes) / 30;
+      const outBps = (trafficOut.bytes - lastOutBytes) / 30;
+      lastInBytes = trafficIn.bytes;
+      lastOutBytes = trafficOut.bytes;
+      const tcp = workerConnected ? good("YES") : bad("NO");
+      const udp = workerUdpEndpoint ? good("YES") : bad("NO");
+      console.log(`[status] Worker TCP=${tcp} UDP=${udp} | tcpSessions=${tcpSessions.size} udpClients=${udpClients.size} | conns=${fmtCount(totalConnections)} pkt=${fmtCount(trafficIn.packets + trafficOut.packets)} | down=${fmtRate(outBps)} up=${fmtRate(inBps)}`);
     }
   }, 10_000).unref();
 
