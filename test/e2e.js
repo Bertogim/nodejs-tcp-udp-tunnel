@@ -174,7 +174,9 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   });
   collect(server, 'server', store);
 
-  const client = spawn(process.execPath, ['client.js'], { cwd: tmp, env: { ...process.env } });
+  // The 'old' baseline server predates TLS, so its client must run plaintext.
+  const clientArgs = MODE === 'old' ? ['client.js', '--notls'] : ['client.js'];
+  const client = spawn(process.execPath, clientArgs, { cwd: tmp, env: { ...process.env } });
   collect(client, 'client', store);
 
   const result = { mode: MODE, tmp, ok: false, checks: {}, diagnostics: {} };

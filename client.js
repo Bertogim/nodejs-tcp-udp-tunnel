@@ -20,16 +20,16 @@ const TLS_IDENTITY = "TUN1";
 const TLS_CIPHERS = "PSK-AES256-GCM-SHA384:PSK-AES128-GCM-SHA256:PSK-CHACHA20-POLY1305";
 
 // --- CLI arguments ---
-// Usage: node client.js [config.json] [--tls] [--log-dir <path>] [--no-log]
+// Usage: node client.js [config.json] [--notls] [--log-dir <path>] [--no-log]
 function parseArgs(argv) {
-  const opts = { positional: [], logDir: null, noLog: false, version: false, help: false, tls: false, showIp: false, hideIp: false };
+  const opts = { positional: [], logDir: null, noLog: false, version: false, help: false, tls: true, showIp: false, hideIp: false };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--no-log" || a === "--no-logs") opts.noLog = true;
     else if (a === "--log-dir") opts.logDir = argv[++i] || null;
     else if (a.startsWith("--log-dir=")) opts.logDir = a.slice("--log-dir=".length);
     else if (a === "--tls") opts.tls = true;
-    else if (a === "--no-tls") opts.tls = false;
+    else if (a === "--notls" || a === "--no-tls") opts.tls = false;
     else if (a === "--showip" || a === "--show-ip") opts.showIp = true;
     else if (a === "--hideip" || a === "--hide-ip") opts.hideIp = true;
     else if (a === "--version" || a === "-v") opts.version = true;
@@ -307,7 +307,9 @@ function printHelp() {
 Usage: node client.js [config.json] [options]
 
 Options:
-  --tls                Encrypt the worker control connection (server must use --tls)
+  --notls              Disable TLS on the worker control connection
+                       (TLS is enabled by default; the server must then run
+                       with --notls too. --tls is accepted and redundant)
   --showip             Show full IP addresses in logs (saved to ip-settings.json)
   --hideip             Mask the last 2 octets of IPs again (default, saved to ip-settings.json)
   --log-dir <path>     Directory for log files (default worker-logs/)
@@ -318,7 +320,7 @@ Options:
 Torrent proxy: set "socks": { "enabled": true, "socket": "127.0.0.1:1080" }
 in client.json and point qBittorrent's SOCKS5 proxy at it (see README).
 
-Environment: TLS=1, SHOW_IP/HIDE_IP, NO_LOG, LOG_DIR, UDP_SESSION_TIMEOUT_MS, MAX_UDP_SESSIONS.`);
+Environment: NOTLS=1, SHOW_IP/HIDE_IP, NO_LOG, LOG_DIR, UDP_SESSION_TIMEOUT_MS, MAX_UDP_SESSIONS.`);
 }
 
 // --- Graceful shutdown (Pterodactyl-friendly: SIGTERM/SIGINT only) ---
@@ -1652,8 +1654,7 @@ const EXAMPLE_CONFIG = {
     tcp: { enabled: true, socket: "127.0.0.1:7000" },
     udp: { enabled: true, socket: "127.0.0.1:7000" },
     http: { comment: "Detects HTTP to send to another socket. This can break some specific server-first games", enabled: false, socket: "127.0.0.1:8080" },
-    socks: { comment: "Local SOCKS5 proxy for torrent clients (qBittorrent). Outbound traffic exits through the public server, so peers and trackers see the server IP. No authentication: keep it on 127.0.0.1", enabled: false, socket: "127.0.0.1:1080" },
-    tls: { comment: "Encrypt the control channel with the server. The server must be started with --tls or TLS=1", enabled: false }
+    socks: { comment: "Local SOCKS5 proxy for torrent clients (qBittorrent). Outbound traffic exits through the public server, so peers and trackers see the server IP. No authentication: keep it on 127.0.0.1", enabled: false, socket: "127.0.0.1:1080" }
   }]
 };
 
@@ -1721,11 +1722,6 @@ async function runSetup() {
   let socksSocket = "127.0.0.1:1080";
   if (socksAnswer === "2") socksSocket = await askSocket("socks socket (IP:port)", "127.0.0.1:1080");
 
-  let tlsAnswer = "pending";
-  while (!["", "1", "2"].includes(tlsAnswer)) {
-    tlsAnswer = await ask("encrypt the control channel with TLS? 1 no, 2 yes (Enter for no)", "1");
-  }
-
   rl.close();
 
   const config = {
@@ -1734,8 +1730,7 @@ async function runSetup() {
       tcp: { enabled: mode === "1" || mode === "3", socket: tcpSocket },
       udp: { enabled: mode === "2" || mode === "3", socket: udpSocket },
       http: { comment: EXAMPLE_CONFIG.config[0].http.comment, enabled: httpAnswer === "2", socket: httpSocket },
-      socks: { comment: EXAMPLE_CONFIG.config[0].socks.comment, enabled: socksAnswer === "2", socket: socksSocket },
-      tls: { comment: EXAMPLE_CONFIG.config[0].tls.comment, enabled: tlsAnswer === "2" }
+      socks: { comment: EXAMPLE_CONFIG.config[0].socks.comment, enabled: socksAnswer === "2", socket: socksSocket }
     }]
   };
   fs.writeFileSync(CONFIG_PATH, JSON.stringify(config, null, 4));
@@ -1758,7 +1753,9 @@ async function main() {
   }
 
   const { config } = JSON.parse(fs.readFileSync(CONFIG_PATH));
-  const TLS_FROM_ENV = ARGS.tls || /^(1|true|yes|on)$/i.test(process.env.TLS || process.env.TLS_ENABLED || "");
+  // TLS is ON by default. It is controlled exclusively by the --notls flag
+  // (or NOTLS=1); the config file no longer carries a tls block.
+  const TLS_ENABLED = ARGS.tls && !/^(1|true|yes|on)$/i.test(process.env.NOTLS || process.env.NO_TLS || "");
   ui.banner(`nodejs-tcp-udp-tunnel v${VERSION}`, "worker client");
   console.log(NO_LOG ? "[*] Logging disabled" : `[*] Logging to ${LOG_DIR}`);
   console.log(ipMode === "show"
@@ -1773,7 +1770,7 @@ async function main() {
     const httpData = parseSocket(c.http.socket, "HTTP SOCKET");
     const enableSocks = !!(c.socks && c.socks.enabled);
     const socksData = parseSocket((c.socks && c.socks.socket) || "127.0.0.1:1080", "SOCKS SOCKET");
-    const enableTls = TLS_FROM_ENV || !!(c.tls && c.tls.enabled);
+    const enableTls = TLS_ENABLED;
 
     console.log(`[*] Configuring instance: ${c.vps.socket}`);
     console.log(`[*] TCP: ${c.tcp.enabled ? "on" : "off"} ${c.tcp.socket}`);

@@ -36,7 +36,7 @@ node server.js 8080
 
 - The server automatically creates a `server-logs/` folder and writes a new log file per run (timestamped). See [Logging](#logging) to change the directory or disable it.
 
-- The server listens on all interfaces (`0.0.0.0`) by default. Use `--bind <ip>` to restrict it, `--tls` to require an encrypted control channel, and `--blacklist <file>` to load deny‑listed IPs. Run `node server.js --help` for all options (see [Command Line Flags](#command-line-flags)).
+- The server listens on all interfaces (`0.0.0.0`) by default. Use `--bind <ip>` to restrict it, `--notls` to disable the encrypted control channel (TLS is on by default), and `--blacklist <file>` to load deny‑listed IPs. Run `node server.js --help` for all options (see [Command Line Flags](#command-line-flags)).
 
 ---
 
@@ -55,8 +55,9 @@ tcp socket (IP:port): 127.0.0.1:25565
 udp socket (IP:port) (Enter for same as TCP) [127.0.0.1:25565]:
 add http redirection to another socket? 1 no, 2 yes (Enter for no) [1]:
 enable the local SOCKS5 torrent proxy (qBittorrent)? 1 no, 2 yes (Enter for no) [1]:
-encrypt the control channel with TLS? 1 no, 2 yes (Enter for no) [1]:
 ```
+
+The control channel is encrypted with TLS by default; start the client with `--notls` if you need plaintext (the server must then run with `--notls` too).
 
 - The `client.json` file must have this structure:
 
@@ -83,9 +84,6 @@ encrypt the control channel with TLS? 1 no, 2 yes (Enter for no) [1]:
             "socks": {
                 "enabled": false,
                 "socket": "127.0.0.1:1080"
-            },
-            "tls": {
-                "enabled": false
             }
         }
     ]
@@ -100,7 +98,8 @@ Explanation of the fields:
 - **`udp.socket`**: address and port of the local UDP service.
 - **`http`** (optional): when enabled (`enabled: true`), the client inspects the first bytes of each new TCP connection. If it looks like an HTTP request (starts with `GET`, `POST`, etc.), it routes to the specified HTTP port instead of the TCP port. **Caution**: This can break some specific server-first games.
 - **`socks`** (optional): when enabled (`enabled: true`), the client also listens on that address as a **SOCKS5 proxy** and forwards every connection through the tunnel, so it leaves from the public server. This is the torrent mode: point qBittorrent at it. Keep it on `127.0.0.1`, it has no authentication. See [Torrent Proxy (qBittorrent)](#torrent-proxy-qbittorrent).
-- **`tls`** (optional): when `enabled: true`, the worker control connection is encrypted with TLS-PSK (see [Control Channel Security (TLS)](#control-channel-security-tls)). The server must be started with `--tls` or `TLS=1`, otherwise it will reject the encrypted handshake.
+
+TLS is **on by default** on both sides and is controlled with the `--notls` flag, not the config file. See [Control Channel Security (TLS)](#control-channel-security-tls).
 
 Run the client:
 
@@ -182,10 +181,10 @@ peers --> server.js:PORT ==tunnel==> client.js --> qBittorrent listening port   
 ### 1. Server
 
 ```bash
-node server.js 9000 --tls
+node server.js 9000
 ```
 
-Nothing else is needed: the torrent mode is driven by the client. `--tls` is recommended so the token is not sent in clear text. By default the server refuses to open connections to loopback/private/link-local destinations, so an authenticated worker cannot use it to reach the server's own LAN; if you really need that, start it with `--allow-private-targets`.
+Nothing else is needed: the torrent mode is driven by the client, and the control channel is TLS‑encrypted by default so the token is not sent in clear text. By default the server refuses to open connections to loopback/private/link-local destinations, so an authenticated worker cannot use it to reach the server's own LAN; if you really need that, start it with `--allow-private-targets`.
 
 ### 2. Client
 
@@ -199,8 +198,7 @@ Nothing else is needed: the torrent mode is driven by the client. `--tls` is rec
             "tcp": { "enabled": true, "socket": "127.0.0.1:9000" },
             "udp": { "enabled": true, "socket": "127.0.0.1:9000" },
             "http": { "enabled": false, "socket": "127.0.0.1:8080" },
-            "socks": { "enabled": true, "socket": "127.0.0.1:1080" },
-            "tls": { "enabled": true }
+            "socks": { "enabled": true, "socket": "127.0.0.1:1080" }
         }
     ]
 }
@@ -222,7 +220,7 @@ With tracker announces proxied, the tracker records the server's IP and your lis
 ### Torrent mode limitations
 
 - All BitTorrent traffic goes through the public server: its bandwidth and monthly transfer quota are the limit.
-- The data plane is **not** encrypted by `--tls` (only the control channel is). Between home and server the tunnel uses its own framing, but that is not cryptographic protection; layer WireGuard/SSH on top if you need it.
+- The data plane is **not** encrypted by TLS (only the control channel is). Between home and server the tunnel uses its own framing, but that is not cryptographic protection; layer WireGuard/SSH on top if you need it.
 - The SOCKS5 listener has no authentication and is meant for `127.0.0.1`. Do not expose it to your LAN or the internet.
 - The UDP relay is IPv4-only, there is one worker per server, and IPv6 peers are not reached through the relay.
 
@@ -238,11 +236,11 @@ With tracker announces proxied, the tracker records the server's IP and your lis
 
 ## Control Channel Security (TLS)
 
-The worker control connection (the TCP link between the server and the client that carries the token and all tunnel metadata) can be encrypted with **TLS‑PSK 1.2**. No certificates are needed — the pre‑shared key is derived automatically from the token (`SHA‑256(token)`), so there is nothing extra to configure or exchange.
+The worker control connection (the TCP link between the server and the client that carries the token and all tunnel metadata) is encrypted by default with **TLS‑PSK 1.2**. No certificates are needed — the pre‑shared key is derived automatically from the token (`SHA‑256(token)`), so there is nothing extra to configure or exchange.
 
-- **Server**: start with `--tls` (or `TLS=1`). When enabled the server **refuses plaintext worker handshakes** (`plaintext worker rejected (TLS required)`), so an attacker cannot force a downgrade.
-- **Client**: enable `tls: { "enabled": true }` in `client.json`, or pass `--tls` / set `TLS=1`.
-- TLS is **opt‑in and off by default**, so existing plaintext deployments keep working unchanged. When the server runs plaintext, clients with TLS enabled will not be able to connect (and vice versa) — both sides must agree.
+- **Server**: TLS is required by default and the server **refuses plaintext worker handshakes** (`plaintext worker rejected (TLS required)`), so an attacker cannot force a downgrade. Start it with `--notls` (or `NOTLS=1`) if you really want plaintext.
+- **Client**: TLS is enabled by default too. Start it with `--notls` (or `NOTLS=1`) to disable it. There is no `tls` block in `client.json` anymore; the flag is the only switch.
+- Both sides must agree: a TLS client cannot connect to a `--notls` server and vice versa. (`--tls` is still accepted on both sides as a redundant no‑op.)
 - Ciphers: `PSK-AES256-GCM-SHA384`, `PSK-AES128-GCM-SHA256`, `PSK-CHACHA20-POLY1305` (TLS 1.2 only).
 
 > **Note on the data plane**: TLS protects the control channel only. Forwarded TCP data and UDP datagrams still travel between server and client as they always did. For full end‑to‑end encryption of the *tunneled* traffic you still need to layer your own encryption on top (e.g. WireGuard, an SSH tunnel on another port, or application‑level TLS like Minecraft's built‑in encryption).
@@ -329,7 +327,7 @@ Server (`node server.js [port] [options]`):
 | Flag | Description |
 |------|-------------|
 | `--bind <ip>` | Address to listen on (default `0.0.0.0`) |
-| `--tls` | Require TLS‑PSK on the worker control connection |
+| `--notls` | Disable TLS‑PSK on the worker control connection (TLS is on by default) |
 | `--allow-private-targets` | Let the torrent proxy reach loopback/private addresses (off by default) |
 | `--blacklist <file>` | Load IP/CIDR blacklist entries from a file |
 | `--showip` | Show full IP addresses in logs (saved to `ip-settings.json`) |
@@ -343,7 +341,7 @@ Client (`node client.js [config.json] [options]`):
 
 | Flag | Description |
 |------|-------------|
-| `--tls` | Encrypt the worker control connection (server must use `--tls`) |
+| `--notls` | Disable TLS on the worker control connection (TLS is on by default; the server must use `--notls` too) |
 | `--showip` | Show full IP addresses in logs (saved to `ip-settings.json`) |
 | `--hideip` | Mask the last 2 octets of IPs again (default, saved to `ip-settings.json`) |
 | `--log-dir <path>` | Directory for log files (default `worker-logs/`) |
@@ -607,12 +605,12 @@ The `test:regression` suite is the sensitivity check: it runs the pre-optimizati
 
 ### What is NOT protected (threat model)
 
-- **Transport encryption is optional.** By default the control connection is plain TCP and the token travels in the clear inside `AUTH_HELLO`; start the server with `--tls` and the client with `tls.enabled` to encrypt the control channel with TLS‑PSK (see [Control Channel Security (TLS)](#control-channel-security-tls)). While TLS is enabled the server rejects plaintext worker handshakes, protecting against token theft by on‑path/MITM attackers. Without TLS, run the tunnel only over a trusted network.
+- **Transport encryption is on by default.** The control connection is encrypted with TLS‑PSK from the start, so the token never travels in the clear; start both sides with `--notls` if you really want plaintext (see [Control Channel Security (TLS)](#control-channel-security-tls)). While TLS is enabled the server rejects plaintext worker handshakes, protecting against token theft by on‑path/MITM attackers. Without TLS, run the tunnel only over a trusted network.
 - **Forwarded traffic is not encrypted.** TLS protects the *control* channel; the tunneled TCP/UDP data is still relayed unencrypted. If the tunneled service carries sensitive data you should layer your own encryption on top.
 - **UDP is unauthenticated per datagram** and cannot be encrypted by this design; source addresses are spoofable, so UDP tunnels can be abused as relays/amplifiers.
 - **The public port is an open relay by design.** Anyone who can reach it gets their TCP connection forwarded to your local service. Security of that service (SSH keys, game auth, etc.) is what actually protects it.
 - **The torrent-mode SOCKS5 listener has no authentication.** It is bound to `127.0.0.1` by default and is meant to be used only by local applications; binding it to `0.0.0.0` turns it into an open proxy on your LAN. The client logs a warning when you do that.
-- **In torrent mode the public server is your exit node.** It sees your peer/tracker traffic and its IP is the one peers and trackers record. Traffic between your machine and the server is not encrypted by `--tls`.
+- **In torrent mode the public server is your exit node.** It sees your peer/tracker traffic and its IP is the one peers and trackers record. Traffic between your machine and the server is not encrypted by TLS (the control channel is).
 - Limits are **soft** protections for availability, not confidentiality.
 
 ---
@@ -623,7 +621,7 @@ The `test:regression` suite is the sensitivity check: it runs the pre-optimizati
 |----------------|---------------------------------------|---------|
 | `PORT` / `SERVER_PORT` | Port to listen on (also positional arg) | (prompt) |
 | `BIND_HOST`    | Address to listen on (also `--bind`) | `0.0.0.0` |
-| `TLS` / `TLS_ENABLED` | Set to `1`/`true` to require TLS‑PSK on the control channel (also `--tls`) | (disabled) |
+| `NOTLS` / `NO_TLS` | Set to `1`/`true` to disable TLS‑PSK on the control channel (also `--notls`) | TLS enabled |
 | `IP_BLACKLIST` | Inline IP/CIDR blacklist entries, comma/`;`/newline separated | (none) |
 | `BLACKLIST_FILE` | Load IP/CIDR blacklist entries from a file (also `--blacklist`) | (none) |
 | `SHOW_IP` / `HIDE_IP` | Set `SHOW_IP=1` to reveal full IPs, `HIDE_IP=1` to mask the last 2 octets (also `--showip`/`--hideip`; persisted to `ip-settings.json`) | `hide` (masked) |
@@ -651,7 +649,7 @@ The `test:regression` suite is the sensitivity check: it runs the pre-optimizati
 
 | Variable       | Description                           | Default |
 |----------------|---------------------------------------|---------|
-| `TLS` / `TLS_ENABLED` | Set to `1`/`true` to encrypt the control channel (also `--tls` or `tls.enabled` in config) | (disabled) |
+| `NOTLS` / `NO_TLS` | Set to `1`/`true` to disable TLS on the control channel (also `--notls`) | TLS enabled |
 | `SHOW_IP` / `HIDE_IP` | Set `SHOW_IP=1` to reveal full IPs, `HIDE_IP=1` to mask the last 2 octets (also `--showip`/`--hideip`; persisted to `ip-settings.json`) | `hide` (masked) |
 | `STATS_INTERVAL_MS` | Min interval between `[stats]` lines when output is not a TTY | `30000` (30 s) |
 | `LOG_DIR`      | Directory for log files (also `--log-dir`) | `worker-logs/` |
@@ -667,9 +665,9 @@ The `test:regression` suite is the sensitivity check: it runs the pre-optimizati
 |---------|--------------|----------|
 | Connection refused | Server not running or firewall blocking port | Start the server; allow TCP and UDP on the port in the firewall. |
 | Authentication failed | Token mismatch | Copy the exact token from the server's `token` file to `client.json`. |
-| "TLS required" / connection drops instantly | One side has TLS on and the other off | Enable TLS on both sides (server `--tls`, client `tls.enabled: true`). |
+| "TLS required" / connection drops instantly | One side has TLS on and the other off | Match both sides: TLS is on by default, so either remove `--notls` from the side that has it, or add `--notls` to both. |
 | IP is blocked (TCP dropped / UDP ignored) | Blacklist entry matches the source IP | Remove the IP/CIDR from `blacklist.txt`, `--blacklist <file>`, or `IP_BLACKLIST`. |
-| Both sides kept the same `--tls` but connection still fails | `token` file predates TLS / was regenerated | TLS derives its key from the token — delete `token`, restart the server, and copy the new value to the client. |
+| Both sides agree on TLS but connection still fails | `token` file predates TLS / was regenerated | TLS derives its key from the token — delete `token`, restart the server, and copy the new value to the client. |
 | UDP not working | UDP port blocked or client UDP socket not connected | Ensure both TCP and UDP are open on the hosting firewall. Check client logs for UDP errors. |
 | qBittorrent cannot connect through the proxy | SOCKS5 listener off, tunnel down, or wrong port | The client log must show `SOCKS5 torrent proxy listening` and `[+] authenticated`; while the tunnel is down the SOCKS5 listener rejects connections on purpose. |
 | Peers cannot connect back to me | Announced port does not match the public port | Use the same port number for the tunnel and qBittorrent's listening port, and route tracker announces through the proxy (or set the announce IP). |

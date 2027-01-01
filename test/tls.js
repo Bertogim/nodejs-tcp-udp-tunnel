@@ -1,7 +1,8 @@
 // test/tls.js — TLS-PSK control channel end-to-end.
-// Verifies that with the server running under --tls the worker can only connect
-// through TLS: the plaintext handshake is rejected and a wrong token cannot
-// complete the handshake, while TCP and UDP traffic still work normally.
+// Verifies that TLS is enabled by default on both sides (no flags needed): the
+// plaintext handshake is rejected and a wrong token cannot complete the
+// handshake, while TCP and UDP traffic still work normally. A second phase
+// checks that --notls disables TLS on both server and client.
 
 const { spawn } = require('child_process');
 const net = require('net');
@@ -78,7 +79,6 @@ function tlsConnect(port, token, timeoutMs) {
       tcp: { enabled: true, socket: `127.0.0.1:${originTcpPort}` },
       udp: { enabled: true, socket: `127.0.0.1:${originUdpPort}` },
       http: { enabled: false, socket: `127.0.0.1:${originTcpPort}` },
-      tls: { enabled: true },
     }],
   }, null, 2));
 
@@ -89,7 +89,8 @@ function tlsConnect(port, token, timeoutMs) {
   await new Promise((res) => originUdp.bind(originUdpPort, '127.0.0.1', res));
 
   let serverOut = '';
-  const server = spawn(process.execPath, ['server.js', '--tls'], {
+  // TLS is now ON by default: no --tls flag needed on either side.
+  const server = spawn(process.execPath, ['server.js'], {
     cwd: tmp, env: { ...process.env, SERVER_PORT: String(serverPort) },
   });
   server.stdout.on('data', (d) => { serverOut += d.toString(); });
@@ -155,6 +156,43 @@ function tlsConnect(port, token, timeoutMs) {
     for (const p of [client, server]) { try { p.kill('SIGKILL'); } catch {} }
     try { originTcp.close(); } catch {}
     try { originUdp.close(); } catch {}
+  }
+
+  // --- Phase 2: --notls must disable TLS on both sides ---
+  if (ASSERT) {
+    const phase2 = { notlsOk: false, clientSaysOff: false, serverSaysDisabled: false };
+    try {
+      const server2Port = await freePort();
+      const origin2Tcp = await freePort();
+      const origin2Udp = await freePort();
+      fs.writeFileSync(path.join(tmp, 'client2.json'), JSON.stringify({
+        config: [{
+          vps: { socket: `127.0.0.1:${server2Port}`, token },
+          tcp: { enabled: true, socket: `127.0.0.1:${origin2Tcp}` },
+          udp: { enabled: true, socket: `127.0.0.1:${origin2Udp}` },
+          http: { enabled: false, socket: `127.0.0.1:${origin2Tcp}` },
+        }],
+      }, null, 2));
+      const server2 = spawn(process.execPath, ['server.js', '--notls'], {
+        cwd: tmp, env: { ...process.env, SERVER_PORT: String(server2Port) },
+      });
+      let server2Out = '';
+      server2.stdout.on('data', (d) => { server2Out += d.toString(); });
+      let client2Out = '';
+      const client2 = spawn(process.execPath, ['client.js', 'client2.json', '--notls'], { cwd: tmp });
+      client2.stdout.on('data', (d) => { client2Out += d.toString(); });
+      await waitForOutput(server2, /TCP listening/, 10000, 'server2');
+      await waitForOutput(client2, /\[\+\] authenticated/, 15000, 'client2');
+      phase2.clientSaysOff = client2Out.includes('[*] TLS: off');
+      phase2.serverSaysDisabled = server2Out.includes('Control TLS: disabled');
+      phase2.notlsOk = phase2.clientSaysOff && phase2.serverSaysDisabled;
+      client2.kill('SIGKILL');
+      server2.kill('SIGKILL');
+    } catch (e) {
+      phase2.error = e.message;
+    }
+    result.phase2 = phase2;
+    result.ok = result.ok && phase2.notlsOk;
   }
 
   console.log(JSON.stringify(result, null, 2));

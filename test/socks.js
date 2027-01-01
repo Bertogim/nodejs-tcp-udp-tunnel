@@ -140,7 +140,6 @@ async function startStack(originTcp, originUdp, allowPrivate) {
       udp: { enabled: true, socket: `127.0.0.1:${originUdp}` },
       http: { enabled: false, socket: `127.0.0.1:${originTcp}` },
       socks: { enabled: true, socket: `127.0.0.1:${socksPort}` },
-      tls: { enabled: false },
     }],
   }, null, 2));
 

@@ -4,3 +4,4 @@ server-logs/
 worker-logs/
 *.log
 *-v8.log
+client.json

@@ -89,7 +89,9 @@ function authTimeout(serverPort) {
   const result = { ok: false, wrongAuthResults: [], authTimeout: null, authFailLogs: 0 };
 
   let serverOutput = '';
-  const server = spawn(process.execPath, ['server.js'], {
+  // This test exercises the plaintext auth path (bad token, partial-auth
+  // timeout), so the test server must run with TLS disabled.
+  const server = spawn(process.execPath, ['server.js', '--notls'], {
     cwd: tmp,
     env: {
       ...process.env,

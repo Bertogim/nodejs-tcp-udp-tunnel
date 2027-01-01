@@ -124,17 +124,17 @@ const TLS_IDENTITY = "TUN1";
 const TLS_CIPHERS = "PSK-AES256-GCM-SHA384:PSK-AES128-GCM-SHA256:PSK-CHACHA20-POLY1305";
 
 // --- CLI arguments ---
-// Usage: node server.js [port] [--log-dir <path>] [--no-log] [--tls]
+// Usage: node server.js [port] [--log-dir <path>] [--no-log] [--notls]
 //        [--blacklist <file>] [--bind <ip>]
 function parseArgs(argv) {
-  const opts = { positional: [], logDir: null, noLog: false, version: false, help: false, tls: false, blacklist: null, bind: null, showIp: false, hideIp: false, allowPrivateTargets: false };
+  const opts = { positional: [], logDir: null, noLog: false, version: false, help: false, tls: true, blacklist: null, bind: null, showIp: false, hideIp: false, allowPrivateTargets: false };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--no-log" || a === "--no-logs") opts.noLog = true;
     else if (a === "--log-dir") opts.logDir = argv[++i] || null;
     else if (a.startsWith("--log-dir=")) opts.logDir = a.slice("--log-dir=".length);
     else if (a === "--tls") opts.tls = true;
-    else if (a === "--no-tls") opts.tls = false;
+    else if (a === "--notls" || a === "--no-tls") opts.tls = false;
     else if (a === "--allow-private-targets") opts.allowPrivateTargets = true;
     else if (a === "--blacklist") opts.blacklist = argv[++i] || null;
     else if (a.startsWith("--blacklist=")) opts.blacklist = a.slice("--blacklist=".length);
@@ -415,8 +415,8 @@ Usage: node server.js [port] [options]
 
 Options:
   --bind <ip>          Address to listen on (default 0.0.0.0)
-  --tls                Require TLS-PSK on the worker control connection
-                       (the client must enable tls in its config)
+  --notls              Disable TLS-PSK on the worker control connection
+                       (TLS is enabled by default; --tls is accepted and redundant)
   --allow-private-targets
                        Let the torrent proxy reach loopback/private addresses
                        (off by default; never enable it on a public server)
@@ -428,7 +428,7 @@ Options:
   -h, --help           Show this help and exit
   -v, --version        Show version and exit
 
-Environment: SERVER_PORT/PORT, BIND_HOST, TLS=1, IP_BLACKLIST, BLACKLIST_FILE,
+Environment: SERVER_PORT/PORT, BIND_HOST, NOTLS=1, IP_BLACKLIST, BLACKLIST_FILE,
   SHOW_IP/HIDE_IP, LOG_DIR, NO_LOG, MAX_CONNECTIONS, CONN_RATE_LIMIT_PER_IP and more (see README).`);
 }
 
@@ -602,7 +602,9 @@ async function main() {
   const PORT = detectedPort;
   const TOKEN = getToken();                    // ← token from file
   BLACKLIST = loadBlacklist();
-  const TLS_ENABLED = ARGS.tls || /^(1|true|yes|on)$/i.test(process.env.TLS || process.env.TLS_ENABLED || "");
+  // TLS-PSK is ON by default; disable it with --notls (or NOTLS=1). The old
+  // TLS=1 environment switch is still accepted but redundant now.
+  const TLS_ENABLED = ARGS.tls && !/^(1|true|yes|on)$/i.test(process.env.NOTLS || process.env.NO_TLS || "");
   const BIND_HOST = ARGS.bind || process.env.BIND_HOST || "0.0.0.0";
   const BUFFER_SIZE = 256 * 1024;
   const MAX_PARSER_BUFFER = 1024 * 1024;      // 1 MB max parser buffer size
@@ -665,7 +667,7 @@ async function main() {
 
   console.log(TLS_ENABLED
     ? "[*] Control TLS: ENABLED (TLS-PSK 1.2, key derived from the token)"
-    : "[*] Control TLS: disabled (start with --tls or TLS=1 to encrypt the control channel)");
+    : "[*] Control TLS: disabled (TLS is on by default; start with --notls or NOTLS=1 to disable it)");
   if (BLACKLIST.entries.length > 0) {
     console.log(`[*] IP blacklist active: ${BLACKLIST.entries.length} entr${BLACKLIST.entries.length === 1 ? "y" : "ies"} from ${BLACKLIST.sources.join(", ")}`);
   }
