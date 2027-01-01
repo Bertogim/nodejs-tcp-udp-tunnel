@@ -11,7 +11,7 @@ const path = require("path");
 const readline = require("readline");
 const crypto = require("crypto");
 
-const VERSION = "1.7.0";
+const VERSION = "1.7.1";
 
 // TLS-PSK on the worker control channel (no certificates required). The key is
 // derived from the same token the server uses, so it must match on both ends.

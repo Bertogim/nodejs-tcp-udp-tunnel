@@ -114,7 +114,7 @@ function createServerAddons(options) {
 }
 
 
-const VERSION = "1.7.0";
+const VERSION = "1.7.1";
 
 // TLS-PSK (no certificates needed) used for the worker control channel when
 // enabled. The key is derived from the token, so auth and encryption share the

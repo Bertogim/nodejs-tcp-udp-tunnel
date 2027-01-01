@@ -26,7 +26,7 @@ const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
 
-const VERSION = "1.7.0";
+const VERSION = "1.7.1";
 const _tty = process.stdout.isTTY === true;
 
 // TLS-PSK (no certificates) for the worker control channel. Same parameters as
